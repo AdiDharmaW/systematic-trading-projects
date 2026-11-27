@@ -1,0 +1,187 @@
+//@version=6
+indicator("4CCB — Four Candle Contraction Breakout", "4CCB", overlay = true,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// This visual indicator intentionally uses the same rules as the MT5 EA:
+// four completed H1 candle ranges must shrink strictly from oldest to newest.
+
+// ── Inputs ─────────────────────────────────────────────────────────
+string GROUP_PATTERN = "Pattern"
+string GROUP_ATR     = "ATR Entry Buffer"
+string GROUP_RISK    = "Risk Preview"
+string GROUP_VISUALS = "Visuals"
+
+bool useAtrBuffer = input.bool(false, "Use ATR entry buffer", group = GROUP_ATR,
+     tooltip = "Moves the buy-stop above candle 4 and the sell-stop below candle 4 by ATR × multiplier.")
+int atrPeriod = input.int(14, "ATR period", minval = 1, group = GROUP_ATR)
+float atrMultiplier = input.float(0.10, "ATR multiplier", minval = 0.0, step = 0.05, group = GROUP_ATR)
+
+int levelBars = input.int(1, "Level lifetime (H1 bars)", minval = 0, maxval = 100,
+     group = GROUP_PATTERN, tooltip = "0 extends breakout levels indefinitely. The MT5 default is 1 H1 bar.")
+
+string slMethod = input.string("Wick", "Stop-loss method", options = ["Body", "Wick"], group = GROUP_RISK)
+float riskReward = input.float(3.0, "Risk/reward", minval = 0.1, step = 0.1, group = GROUP_RISK)
+bool showRiskPreview = input.bool(true, "Show SL and 3R preview", group = GROUP_RISK)
+
+bool showPatternBox = input.bool(true, "Shade four-candle pattern", group = GROUP_VISUALS)
+bool tintCandles = input.bool(true, "Tint the four candles", group = GROUP_VISUALS)
+bool showCandleLabels = input.bool(true, "Label candles 1–4", group = GROUP_VISUALS)
+bool showBreakoutLevels = input.bool(true, "Show buy/sell breakout levels", group = GROUP_VISUALS)
+bool showFourthSignal = input.bool(true, "Show signal on candle 4", group = GROUP_VISUALS)
+bool showEntryCandle = input.bool(true, "Label entry candle", group = GROUP_VISUALS,
+     tooltip = "Marks the first later candle that touches a pending entry level. If both levels are touched in one historical candle, the order is unknowable from OHLC data.")
+bool tintEntryCandle = input.bool(true, "Tint entry candle", group = GROUP_VISUALS)
+color patternColor = input.color(color.rgb(156, 106, 222), "Pattern color", group = GROUP_VISUALS)
+color buyColor = input.color(color.rgb(38, 166, 154), "Buy color", group = GROUP_VISUALS)
+color sellColor = input.color(color.rgb(239, 83, 80), "Sell color", group = GROUP_VISUALS)
+
+// ── H1 pattern detection ──────────────────────────────────────────
+bool isH1 = timeframe.in_seconds() == 60 * 60
+float candleRange = high - low
+
+// On candle 4: [3] is candle 1 (oldest/largest), current is candle 4
+// (newest/smallest). barstate.isconfirmed prevents an intrabar signal.
+bool fourCcb = isH1 and barstate.isconfirmed and bar_index >= 3 and
+     candleRange[3] > candleRange[2] and
+     candleRange[2] > candleRange[1] and
+     candleRange[1] > candleRange
+float patternHigh = ta.highest(high, 4)
+float patternLow = ta.lowest(low, 4)
+
+// ── Shade/tint all four candles after candle 4 confirms ───────────
+color candleTint = tintCandles and fourCcb ? color.new(patternColor, 15) : na
+barcolor(candleTint, offset = -3, title = "4CCB candle 1")
+barcolor(candleTint, offset = -2, title = "4CCB candle 2")
+barcolor(candleTint, offset = -1, title = "4CCB candle 3")
+barcolor(candleTint, offset =  0, title = "4CCB candle 4")
+
+// Number the four detected candles only after candle 4 closes, so the
+// labels never advertise an unfinished pattern.
+plotshape(showCandleLabels and fourCcb, title = "4CCB candle 1 label",
+     style = shape.labeldown, location = location.abovebar, offset = -3,
+     color = patternColor, text = "C1", textcolor = color.white, size = size.tiny)
+plotshape(showCandleLabels and fourCcb, title = "4CCB candle 2 label",
+     style = shape.labeldown, location = location.abovebar, offset = -2,
+     color = patternColor, text = "C2", textcolor = color.white, size = size.tiny)
+plotshape(showCandleLabels and fourCcb, title = "4CCB candle 3 label",
+     style = shape.labeldown, location = location.abovebar, offset = -1,
+     color = patternColor, text = "C3", textcolor = color.white, size = size.tiny)
+plotshape(showCandleLabels and fourCcb, title = "4CCB candle 4 label",
+     style = shape.labeldown, location = location.abovebar, offset = 0,
+     color = patternColor, text = "C4", textcolor = color.white, size = size.tiny)
+
+if fourCcb and showPatternBox
+    box.new(left = time[3], top = patternHigh,
+         right = time_close, bottom = patternLow, xloc = xloc.bar_time,
+         border_color = color.new(patternColor, 5), border_width = 1,
+         bgcolor = color.new(patternColor, 88))
+
+// ── Signal marker on the fourth (smallest) candle ─────────────────
+plotshape(showFourthSignal and fourCcb, title = "4CCB candle 4 signal",
+     style = shape.labelup, location = location.belowbar, color = patternColor,
+     text = "4CCB", textcolor = color.white, size = size.tiny)
+
+// ── Entry, stop, and target preview ───────────────────────────────
+float atrValue = ta.atr(atrPeriod)
+float entryBuffer = useAtrBuffer ? atrValue * atrMultiplier : 0.0
+float buyEntry = high + entryBuffer
+float sellEntry = low - entryBuffer
+float bodyLow = math.min(open, close)
+float bodyHigh = math.max(open, close)
+float buyStop = slMethod == "Body" ? bodyLow : low
+float sellStop = slMethod == "Body" ? bodyHigh : high
+float buyTarget = buyEntry + (buyEntry - buyStop) * riskReward
+float sellTarget = sellEntry - (sellStop - sellEntry) * riskReward
+
+// ── Track the pending setup and identify its entry candle ─────────
+// This mirrors the EA's OCO behavior using chart OHLC data. A historical
+// candle that spans both entry prices is deliberately marked ambiguous:
+// TradingView cannot recover the intrabar order from a completed candle.
+var bool activeSetup = false
+var float activeBuyEntry = na
+var float activeSellEntry = na
+var int activeSignalBar = na
+var int activeExpiryBar = na
+
+bool longEntryCandle = false
+bool shortEntryCandle = false
+bool ambiguousEntryCandle = false
+
+if activeSetup and barstate.isconfirmed and bar_index > activeSignalBar
+    bool buyTouched = high >= activeBuyEntry
+    bool sellTouched = low <= activeSellEntry
+    if buyTouched and sellTouched
+        ambiguousEntryCandle := true
+        if showEntryCandle
+            label.new(x = bar_index, y = high, text = "BOTH HIT\nORDER UNKNOWN",
+                 xloc = xloc.bar_index, style = label.style_label_down,
+                 color = color.orange, textcolor = color.white, size = size.tiny)
+        activeSetup := false
+    else if buyTouched
+        longEntryCandle := true
+        if showEntryCandle
+            label.new(x = bar_index, y = low, text = "LONG ENTRY\nCANDLE",
+                 xloc = xloc.bar_index, style = label.style_label_up,
+                 color = buyColor, textcolor = color.white, size = size.tiny)
+        activeSetup := false
+    else if sellTouched
+        shortEntryCandle := true
+        if showEntryCandle
+            label.new(x = bar_index, y = high, text = "SHORT ENTRY\nCANDLE",
+                 xloc = xloc.bar_index, style = label.style_label_down,
+                 color = sellColor, textcolor = color.white, size = size.tiny)
+        activeSetup := false
+
+    // levelBars = 1 means the order is valid for exactly the next H1 bar.
+    if activeSetup and levelBars > 0 and bar_index >= activeExpiryBar
+        activeSetup := false
+
+color entryCandleTint = not tintEntryCandle ? na :
+     ambiguousEntryCandle ? color.new(color.orange, 20) :
+     longEntryCandle ? color.new(buyColor, 20) :
+     shortEntryCandle ? color.new(sellColor, 20) : na
+barcolor(entryCandleTint, title = "4CCB entry candle")
+
+int rightBar = bar_index + math.max(levelBars, 1)
+string extension = levelBars == 0 ? extend.right : extend.none
+
+if fourCcb and showBreakoutLevels
+    line.new(x1 = bar_index, y1 = buyEntry, x2 = rightBar, y2 = buyEntry,
+         xloc = xloc.bar_index, extend = extension, color = buyColor, width = 2)
+    line.new(x1 = bar_index, y1 = sellEntry, x2 = rightBar, y2 = sellEntry,
+         xloc = xloc.bar_index, extend = extension, color = sellColor, width = 2)
+    label.new(x = bar_index, y = buyEntry, text = useAtrBuffer ? "BUY + ATR" : "BUY",
+         xloc = xloc.bar_index, style = label.style_label_down,
+         color = buyColor, textcolor = color.white, size = size.tiny)
+    label.new(x = bar_index, y = sellEntry, text = useAtrBuffer ? "SELL − ATR" : "SELL",
+         xloc = xloc.bar_index, style = label.style_label_up,
+         color = sellColor, textcolor = color.white, size = size.tiny)
+
+if fourCcb and showRiskPreview
+    line.new(x1 = bar_index, y1 = buyStop, x2 = rightBar, y2 = buyStop,
+         xloc = xloc.bar_index, extend = extension, color = color.new(sellColor, 35), style = line.style_dashed)
+    line.new(x1 = bar_index, y1 = sellStop, x2 = rightBar, y2 = sellStop,
+         xloc = xloc.bar_index, extend = extension, color = color.new(sellColor, 35), style = line.style_dashed)
+    line.new(x1 = bar_index, y1 = buyTarget, x2 = rightBar, y2 = buyTarget,
+         xloc = xloc.bar_index, extend = extension, color = color.new(buyColor, 35), style = line.style_dotted)
+    line.new(x1 = bar_index, y1 = sellTarget, x2 = rightBar, y2 = sellTarget,
+         xloc = xloc.bar_index, extend = extension, color = color.new(buyColor, 35), style = line.style_dotted)
+
+// Activate the newly confirmed setup after checking whether an older setup
+// entered or expired on this bar. The EA allows only one live setup at once.
+if fourCcb and not activeSetup
+    activeSetup := true
+    activeBuyEntry := buyEntry
+    activeSellEntry := sellEntry
+    activeSignalBar := bar_index
+    activeExpiryBar := levelBars == 0 ? 0 : bar_index + levelBars
+
+// ── Chart-timeframe reminder and alerts ───────────────────────────
+var table statusTable = table.new(position.top_right, 1, 1)
+if barstate.islast
+    table.cell(statusTable, 0, 0, isH1 ? "4CCB • H1" : "4CCB: switch chart to 1H",
+         text_color = color.white,
+         bgcolor = isH1 ? color.new(buyColor, 20) : color.new(sellColor, 10))
+
+alertcondition(fourCcb, title = "4CCB pattern confirmed",
+     message = "4CCB confirmed on {{ticker}} H1. Candle 4 is closed; check the breakout levels.")

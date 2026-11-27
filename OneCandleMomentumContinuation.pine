@@ -1,0 +1,160 @@
+//@version=6
+indicator("One-Candle Momentum Continuation", "1CMC", overlay = true,
+     max_lines_count = 500, max_labels_count = 500)
+
+string GROUP_MOMENTUM = "Momentum"
+string GROUP_PULLBACK = "Pullback and Breakout"
+string GROUP_VISUALS = "Visuals"
+
+int fastEmaLength = input.int(20, "Fast EMA", minval = 1, group = GROUP_MOMENTUM)
+int slowEmaLength = input.int(50, "Slow EMA", minval = 2, group = GROUP_MOMENTUM)
+int atrLength = input.int(14, "ATR period", minval = 1, group = GROUP_MOMENTUM)
+int momentumLookback = input.int(3, "Momentum lookback", minval = 1, maxval = 20,
+     group = GROUP_MOMENTUM,
+     tooltip = "Measures the net directional move over this many completed candles immediately before the pullback.")
+float minimumMomentumAtr = input.float(1.0, "Minimum momentum move (ATR)",
+     minval = 0.0, step = 0.1, group = GROUP_MOMENTUM)
+bool requireEmaSlope = input.bool(true, "Require fast EMA slope", group = GROUP_MOMENTUM)
+
+bool keepPullbackBeyondFastEma = input.bool(true, "Pullback must close beyond fast EMA",
+     group = GROUP_PULLBACK,
+     tooltip = "Bullish setup: bearish pullback must close above the fast EMA. Bearish setup: bullish pullback must close below it.")
+float maximumPullbackPercent = input.float(70.0, "Maximum pullback size (% of previous candle)",
+     minval = 1.0, maxval = 100.0, step = 1.0, group = GROUP_PULLBACK,
+     tooltip = "The pullback candle's complete high-to-low range must not exceed this percentage of the immediately preceding candle's complete range.")
+int triggerWindow = input.int(1, "Breakout window (candles)", minval = 1, maxval = 10,
+     group = GROUP_PULLBACK,
+     tooltip = "1 requires the candle immediately after the pullback to break its level.")
+string breakoutMethod = input.string("Wick break", "Breakout confirmation",
+     options = ["Wick break", "Close beyond"], group = GROUP_PULLBACK)
+bool requireDirectionalTrigger = input.bool(true, "Require trigger candle direction",
+     group = GROUP_PULLBACK,
+     tooltip = "Long triggers must be bullish candles; short triggers must be bearish candles.")
+bool waitForTriggerClose = input.bool(true, "Wait for trigger candle to close",
+     group = GROUP_PULLBACK,
+     tooltip = "Enabled avoids intrabar signals that could change before the candle closes.")
+bool cancelOnSecondPullback = input.bool(true, "Cancel on second opposite candle",
+     group = GROUP_PULLBACK,
+     tooltip = "Enforces a one-candle pullback by cancelling if another opposite candle closes before entry.")
+
+bool showEmas = input.bool(true, "Show EMAs", group = GROUP_VISUALS)
+bool showSetupMarkers = input.bool(true, "Show pullback setup", group = GROUP_VISUALS)
+bool showBreakoutLevels = input.bool(true, "Show breakout level", group = GROUP_VISUALS)
+bool showEntryMarkers = input.bool(true, "Show entry marker", group = GROUP_VISUALS)
+color bullColor = input.color(color.rgb(38, 166, 154), "Bullish color", group = GROUP_VISUALS)
+color bearColor = input.color(color.rgb(239, 83, 80), "Bearish color", group = GROUP_VISUALS)
+
+float fastEma = ta.ema(close, fastEmaLength)
+float slowEma = ta.ema(close, slowEmaLength)
+float atrValue = ta.atr(atrLength)
+
+plot(showEmas ? fastEma : na, "Fast EMA", color = color.new(color.blue, 0), linewidth = 2)
+plot(showEmas ? slowEma : na, "Slow EMA", color = color.new(color.orange, 0), linewidth = 2)
+
+// Momentum is evaluated through the candle immediately before the pullback.
+float priorBullMove = close[1] - close[momentumLookback + 1]
+float priorBearMove = close[momentumLookback + 1] - close[1]
+float priorAtrThreshold = atrValue[1] * minimumMomentumAtr
+
+bool priorBullTrend = close[1] > fastEma[1] and fastEma[1] > slowEma[1]
+bool priorBearTrend = close[1] < fastEma[1] and fastEma[1] < slowEma[1]
+bool bullSlopeValid = not requireEmaSlope or fastEma[1] > fastEma[2]
+bool bearSlopeValid = not requireEmaSlope or fastEma[1] < fastEma[2]
+bool strongBullMomentum = priorBullTrend and bullSlopeValid and priorBullMove >= priorAtrThreshold
+bool strongBearMomentum = priorBearTrend and bearSlopeValid and priorBearMove >= priorAtrThreshold
+
+bool bearishPullback = close < open
+bool bullishPullback = close > open
+bool previousWasNotBearish = close[1] >= open[1]
+bool previousWasNotBullish = close[1] <= open[1]
+float pullbackRange = high - low
+float previousCandleRange = high[1] - low[1]
+bool pullbackSizeValid = previousCandleRange > 0 and
+     pullbackRange <= previousCandleRange * (maximumPullbackPercent / 100.0)
+bool bullPullbackLocation = not keepPullbackBeyondFastEma or close > fastEma
+bool bearPullbackLocation = not keepPullbackBeyondFastEma or close < fastEma
+
+bool newBullSetup = barstate.isconfirmed and bearishPullback and previousWasNotBearish and
+     strongBullMomentum and pullbackSizeValid and bullPullbackLocation
+bool newBearSetup = barstate.isconfirmed and bullishPullback and previousWasNotBullish and
+     strongBearMomentum and pullbackSizeValid and bearPullbackLocation
+
+var bool bullSetupActive = false
+var bool bearSetupActive = false
+var float bullBreakLevel = na
+var float bearBreakLevel = na
+var int bullSetupBar = na
+var int bearSetupBar = na
+var int bullExpiryBar = na
+var int bearExpiryBar = na
+
+bool bullEntry = false
+bool bearEntry = false
+
+bool triggerIsConfirmed = not waitForTriggerClose or barstate.isconfirmed
+
+if bullSetupActive and bar_index > bullSetupBar
+    bool bullLevelBroken = breakoutMethod == "Close beyond" ? close > bullBreakLevel : high > bullBreakLevel
+    bool bullDirectionValid = not requireDirectionalTrigger or close > open
+    if bullLevelBroken and bullDirectionValid and triggerIsConfirmed
+        bullEntry := true
+        bullSetupActive := false
+    else if barstate.isconfirmed and cancelOnSecondPullback and close < open
+        bullSetupActive := false
+    else if barstate.isconfirmed and bar_index >= bullExpiryBar
+        bullSetupActive := false
+
+if bearSetupActive and bar_index > bearSetupBar
+    bool bearLevelBroken = breakoutMethod == "Close beyond" ? close < bearBreakLevel : low < bearBreakLevel
+    bool bearDirectionValid = not requireDirectionalTrigger or close < open
+    if bearLevelBroken and bearDirectionValid and triggerIsConfirmed
+        bearEntry := true
+        bearSetupActive := false
+    else if barstate.isconfirmed and cancelOnSecondPullback and close > open
+        bearSetupActive := false
+    else if barstate.isconfirmed and bar_index >= bearExpiryBar
+        bearSetupActive := false
+
+// A fresh setup is stored only after the opposite-colored pullback closes.
+if newBullSetup and not bullEntry and not bearEntry
+    bullSetupActive := true
+    bearSetupActive := false
+    bullBreakLevel := high
+    bullSetupBar := bar_index
+    bullExpiryBar := bar_index + triggerWindow
+    if showBreakoutLevels
+        line.new(bar_index, bullBreakLevel, bar_index + triggerWindow, bullBreakLevel,
+             xloc = xloc.bar_index, color = bullColor, width = 2)
+
+if newBearSetup and not bullEntry and not bearEntry
+    bearSetupActive := true
+    bullSetupActive := false
+    bearBreakLevel := low
+    bearSetupBar := bar_index
+    bearExpiryBar := bar_index + triggerWindow
+    if showBreakoutLevels
+        line.new(bar_index, bearBreakLevel, bar_index + triggerWindow, bearBreakLevel,
+             xloc = xloc.bar_index, color = bearColor, width = 2)
+
+plotshape(showSetupMarkers and newBullSetup, title = "Bullish pullback setup",
+     style = shape.labeldown, location = location.abovebar, color = color.new(bullColor, 10),
+     text = "1-BAR\nPULLBACK", textcolor = color.white, size = size.tiny)
+plotshape(showSetupMarkers and newBearSetup, title = "Bearish pullback setup",
+     style = shape.labelup, location = location.belowbar, color = color.new(bearColor, 10),
+     text = "1-BAR\nPULLBACK", textcolor = color.white, size = size.tiny)
+
+plotshape(showEntryMarkers and bullEntry, title = "Bullish continuation entry",
+     style = shape.labelup, location = location.belowbar, color = bullColor,
+     text = "BULL\nCONT", textcolor = color.white, size = size.small)
+plotshape(showEntryMarkers and bearEntry, title = "Bearish continuation entry",
+     style = shape.labeldown, location = location.abovebar, color = bearColor,
+     text = "BEAR\nCONT", textcolor = color.white, size = size.small)
+
+alertcondition(newBullSetup, "Bullish pullback ready",
+     "Bullish momentum followed by one bearish pullback on {{ticker}} {{interval}}.")
+alertcondition(newBearSetup, "Bearish pullback ready",
+     "Bearish momentum followed by one bullish pullback on {{ticker}} {{interval}}.")
+alertcondition(bullEntry, "Bullish continuation entry",
+     "Bullish one-candle continuation triggered on {{ticker}} {{interval}}.")
+alertcondition(bearEntry, "Bearish continuation entry",
+     "Bearish one-candle continuation triggered on {{ticker}} {{interval}}.")
